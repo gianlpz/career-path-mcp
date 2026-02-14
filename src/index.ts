@@ -3,51 +3,244 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { readFileSync } from "fs";
+import { dirname, join } from "path";
+import { fileURLToPath } from "url";
 
 // ---------------------------------------------------------------------------
-// Config
+// Paths
 // ---------------------------------------------------------------------------
 
-const ONET_API_KEY = process.env.ONET_API_KEY ?? "";
-const BLS_API_KEY = process.env.BLS_API_KEY ?? "";
-
-const ONET_BASE = "https://services.onetcenter.org/ws";
-const BLS_BASE = "https://api.bls.gov/publicAPI/v2/timeseries/data/";
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const DATA_DIR = join(__dirname, "..", "data", "db_30_1_text");
 
 // ---------------------------------------------------------------------------
-// O*NET helpers
+// TSV parser
 // ---------------------------------------------------------------------------
 
-async function onetFetch(path: string): Promise<any> {
-  if (!ONET_API_KEY) {
-    throw new Error(
-      "ONET_API_KEY is not set. Sign up free at https://services.onetcenter.org/developer/signup"
-    );
-  }
-
-  const url = `${ONET_BASE}${path}`;
-  const res = await fetch(url, {
-    headers: {
-      "X-API-Key": ONET_API_KEY,
-      Accept: "application/json",
-      "User-Agent": "career-path-mcp/1.0",
-    },
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`O*NET API error (${res.status}): ${text}`);
-  }
-
-  return res.json();
+function loadTsv(filename: string): string[][] {
+  const raw = readFileSync(join(DATA_DIR, filename), "utf-8");
+  const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+  // Skip header row, split on tabs
+  return lines.slice(1).map((line) => line.split("\t"));
 }
 
 // ---------------------------------------------------------------------------
-// BLS helpers
+// Data types
 // ---------------------------------------------------------------------------
 
+interface Occupation {
+  code: string;
+  title: string;
+  description: string;
+}
+
+interface SkillEntry {
+  name: string;
+  description: string;
+  importance: number;
+}
+
+interface EducationEntry {
+  label: string;
+  percentage: number;
+}
+
+interface RelatedOccupation {
+  code: string;
+  tier: string;
+  index: number;
+}
+
+// ---------------------------------------------------------------------------
+// Load O*NET data from local files
+// ---------------------------------------------------------------------------
+
+// Occupations: code → { title, description }
+const occupations = new Map<string, Occupation>();
+for (const row of loadTsv("Occupation Data.txt")) {
+  occupations.set(row[0], { code: row[0], title: row[1], description: row[2] });
+}
+
+// Element descriptions from Content Model Reference: elementId → description
+const elementDescriptions = new Map<string, string>();
+for (const row of loadTsv("Content Model Reference.txt")) {
+  elementDescriptions.set(row[0], row[2]);
+}
+
+// Skills: code → SkillEntry[] (sorted by importance, top entries only)
+const skills = new Map<string, SkillEntry[]>();
+for (const row of loadTsv("Skills.txt")) {
+  const code = row[0];
+  const scaleId = row[3];
+  const suppress = row[9];
+  if (scaleId !== "IM" || suppress === "Y") continue;
+
+  const entry: SkillEntry = {
+    name: row[2],
+    description: elementDescriptions.get(row[1]) ?? "",
+    importance: parseFloat(row[4]),
+  };
+
+  if (!skills.has(code)) skills.set(code, []);
+  skills.get(code)!.push(entry);
+}
+// Sort each occupation's skills by importance (highest first)
+for (const entries of skills.values()) {
+  entries.sort((a, b) => b.importance - a.importance);
+}
+
+// Knowledge: code → SkillEntry[] (reusing same shape)
+const knowledge = new Map<string, SkillEntry[]>();
+for (const row of loadTsv("Knowledge.txt")) {
+  const code = row[0];
+  const scaleId = row[3];
+  const suppress = row[9];
+  if (scaleId !== "IM" || suppress === "Y") continue;
+
+  const entry: SkillEntry = {
+    name: row[2],
+    description: elementDescriptions.get(row[1]) ?? "",
+    importance: parseFloat(row[4]),
+  };
+
+  if (!knowledge.has(code)) knowledge.set(code, []);
+  knowledge.get(code)!.push(entry);
+}
+for (const entries of knowledge.values()) {
+  entries.sort((a, b) => b.importance - a.importance);
+}
+
+// Education categories: category number → label
+const eduCategories = new Map<string, string>();
+for (const row of loadTsv("Education, Training, and Experience Categories.txt")) {
+  // Only load Required Level of Education (2.D.1)
+  if (row[0] === "2.D.1") {
+    eduCategories.set(row[3], row[4]);
+  }
+}
+
+// Education: code → EducationEntry[]
+const education = new Map<string, EducationEntry[]>();
+for (const row of loadTsv("Education, Training, and Experience.txt")) {
+  const code = row[0];
+  const elementId = row[1];
+  const scaleId = row[3];
+  const suppress = row[10];
+  if (elementId !== "2.D.1" || scaleId !== "RL" || suppress === "Y") continue;
+
+  const category = row[4];
+  const percentage = parseFloat(row[5]);
+  if (percentage <= 0) continue;
+
+  const label = eduCategories.get(category) ?? `Category ${category}`;
+  const entry: EducationEntry = { label, percentage };
+
+  if (!education.has(code)) education.set(code, []);
+  education.get(code)!.push(entry);
+}
+// Sort by percentage descending
+for (const entries of education.values()) {
+  entries.sort((a, b) => b.percentage - a.percentage);
+}
+
+// Sample titles: code → string[]
+const sampleTitles = new Map<string, string[]>();
+for (const row of loadTsv("Sample of Reported Titles.txt")) {
+  const code = row[0];
+  if (!sampleTitles.has(code)) sampleTitles.set(code, []);
+  sampleTitles.get(code)!.push(row[1]);
+}
+
+// Alternate titles: code → string[] (used for search)
+const alternateTitles = new Map<string, string[]>();
+for (const row of loadTsv("Alternate Titles.txt")) {
+  const code = row[0];
+  if (!alternateTitles.has(code)) alternateTitles.set(code, []);
+  alternateTitles.get(code)!.push(row[1]);
+}
+
+// Related occupations: code → RelatedOccupation[]
+const relatedOccupations = new Map<string, RelatedOccupation[]>();
+for (const row of loadTsv("Related Occupations.txt")) {
+  const code = row[0];
+  const entry: RelatedOccupation = {
+    code: row[1],
+    tier: row[2],
+    index: parseInt(row[3], 10),
+  };
+  if (!relatedOccupations.has(code)) relatedOccupations.set(code, []);
+  relatedOccupations.get(code)!.push(entry);
+}
+for (const entries of relatedOccupations.values()) {
+  entries.sort((a, b) => a.index - b.index);
+}
+
+// ---------------------------------------------------------------------------
+// Search helper
+// ---------------------------------------------------------------------------
+
+interface SearchResult {
+  code: string;
+  title: string;
+  score: number;
+}
+
+function searchCareers(query: string, limit: number): SearchResult[] {
+  const q = query.toLowerCase();
+  const results: SearchResult[] = [];
+
+  for (const [code, occ] of occupations) {
+    let score = 0;
+    const titleLower = occ.title.toLowerCase();
+
+    // Exact title match (highest score)
+    if (titleLower === q) {
+      score = 100;
+    }
+    // Title starts with query
+    else if (titleLower.startsWith(q)) {
+      score = 80;
+    }
+    // Title contains query
+    else if (titleLower.includes(q)) {
+      score = 60;
+    }
+    // Check alternate titles
+    else {
+      const alts = alternateTitles.get(code) ?? [];
+      for (const alt of alts) {
+        if (alt.toLowerCase().includes(q)) {
+          score = 40;
+          break;
+        }
+      }
+    }
+
+    // Check description as last resort
+    if (score === 0 && occ.description.toLowerCase().includes(q)) {
+      score = 20;
+    }
+
+    if (score > 0) {
+      results.push({ code, title: occ.title, score });
+    }
+  }
+
+  // Sort by score (highest first), then alphabetically
+  results.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+  return results.slice(0, limit);
+}
+
+// ---------------------------------------------------------------------------
+// BLS helpers (unchanged — salary data still comes from the live API)
+// ---------------------------------------------------------------------------
+
+const BLS_API_KEY = process.env.BLS_API_KEY ?? "";
+const BLS_BASE = "https://api.bls.gov/publicAPI/v2/timeseries/data/";
+
 function buildBlsSeriesId(socCode: string, dataType: string): string {
-  // National, cross-industry
   const occupation = socCode.replace("-", "").replace(".", "").slice(0, 6);
   return `OEUN0000000000000${occupation}${dataType}`;
 }
@@ -89,7 +282,6 @@ function formatMoney(val: string | null): string {
   return `$${num.toLocaleString("en-US")}`;
 }
 
-// Strips the .XX detail from O*NET codes for BLS lookup (15-1252.00 → 15-1252)
 function toBls(onetCode: string): string {
   return onetCode.replace(/\.\d+$/, "");
 }
@@ -100,7 +292,7 @@ function toBls(onetCode: string): string {
 
 const server = new McpServer({
   name: "career-path-mcp",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 // ---- Tool 1: search_careers --------------------------------------------------
@@ -113,22 +305,16 @@ server.tool(
     limit: z.number().min(1).max(20).default(10).describe("Max results to return (1-20)"),
   },
   async ({ query, limit }) => {
-    const data = await onetFetch(
-      `/online/search?keyword=${encodeURIComponent(query)}&end=${limit}`
-    );
+    const results = searchCareers(query, limit);
 
-    if (!data.occupation?.length) {
+    if (results.length === 0) {
       return {
         content: [{ type: "text", text: `No careers found matching "${query}".` }],
       };
     }
 
-    const lines = data.occupation.map((o: any, i: number) => {
-      const outlook = o.tags?.bright_outlook ? " ⭐ Bright Outlook" : "";
-      return `${i + 1}. **${o.title}** (${o.code})${outlook}`;
-    });
-
-    const header = `Found ${data.total} careers matching "${query}" (showing ${data.occupation.length}):\n`;
+    const lines = results.map((r, i) => `${i + 1}. **${r.title}** (${r.code})`);
+    const header = `Found ${results.length} careers matching "${query}":\n`;
     return {
       content: [{ type: "text", text: header + lines.join("\n") }],
     };
@@ -146,61 +332,51 @@ server.tool(
       .describe("O*NET occupation code, e.g. '15-1252.00' for Software Developers"),
   },
   async ({ code }) => {
-    // Fetch overview, skills, knowledge, and education in parallel
-    const [overview, skills, knowledge, education] = await Promise.all([
-      onetFetch(`/online/occupations/${encodeURIComponent(code)}/`),
-      onetFetch(`/online/occupations/${encodeURIComponent(code)}/summary/skills`),
-      onetFetch(`/online/occupations/${encodeURIComponent(code)}/summary/knowledge`),
-      onetFetch(`/online/occupations/${encodeURIComponent(code)}/summary/education`),
-    ]);
+    const occ = occupations.get(code);
+    if (!occ) {
+      return {
+        content: [{ type: "text", text: `No career found with code "${code}".` }],
+      };
+    }
 
-    let text = `# ${overview.title} (${overview.code})\n\n`;
+    let text = `# ${occ.title} (${occ.code})\n\n`;
 
     // Description
-    if (overview.description) {
-      text += `## What They Do\n${overview.description}\n\n`;
-    }
+    text += `## What They Do\n${occ.description}\n\n`;
 
     // Common job titles
-    if (overview.sample_of_reported_titles?.length) {
+    const titles = sampleTitles.get(code);
+    if (titles?.length) {
       text += `## Common Job Titles\n`;
-      text += overview.sample_of_reported_titles.join(", ") + "\n\n";
+      text += titles.join(", ") + "\n\n";
     }
 
-    // Bright outlook
-    if (overview.tags?.bright_outlook) {
-      text += `> ⭐ **Bright Outlook** — This career is projected to grow quickly or have many openings.\n\n`;
-    }
-
-    // Skills
-    if (skills.element?.length) {
+    // Top skills (show top 10)
+    const occSkills = skills.get(code);
+    if (occSkills?.length) {
       text += `## Top Skills\n`;
-      for (const s of skills.element) {
+      for (const s of occSkills.slice(0, 10)) {
         text += `- **${s.name}**: ${s.description}\n`;
       }
       text += "\n";
     }
 
-    // Knowledge
-    if (knowledge.element?.length) {
+    // Key knowledge areas (show top 10)
+    const occKnowledge = knowledge.get(code);
+    if (occKnowledge?.length) {
       text += `## Key Knowledge Areas\n`;
-      for (const k of knowledge.element) {
+      for (const k of occKnowledge.slice(0, 10)) {
         text += `- **${k.name}**: ${k.description}\n`;
       }
       text += "\n";
     }
 
     // Education
-    const eduData = education.education ?? education.response ?? education;
-    if (Array.isArray(eduData) && eduData.length) {
+    const occEdu = education.get(code);
+    if (occEdu?.length) {
       text += `## Typical Education\n`;
-      const sorted = [...eduData].sort(
-        (a: any, b: any) => (b.percentage_of_respondents ?? 0) - (a.percentage_of_respondents ?? 0)
-      );
-      for (const e of sorted) {
-        if (e.percentage_of_respondents) {
-          text += `- ${e.title}: ${e.percentage_of_respondents}% of workers\n`;
-        }
+      for (const e of occEdu) {
+        text += `- ${e.label}: ${e.percentage.toFixed(1)}% of workers\n`;
       }
       text += "\n";
     }
@@ -226,7 +402,6 @@ server.tool(
   async ({ code, title }) => {
     const blsCode = toBls(code);
 
-    // Series: employment (01), annual median (13), annual 10th pct (11), annual 90th pct (15), annual mean (04)
     const seriesIds = [
       buildBlsSeriesId(blsCode, "01"),
       buildBlsSeriesId(blsCode, "13"),
@@ -253,9 +428,9 @@ server.tool(
       seriesMap[s.seriesID] = latestValue(s);
     }
 
-    const displayTitle = title ? `${title} (${blsCode})` : blsCode;
+    const displayTitle = title ?? occupations.get(code)?.title ?? blsCode;
 
-    let text = `# Salary Data: ${displayTitle}\n`;
+    let text = `# Salary Data: ${displayTitle} (${blsCode})\n`;
     text += `*Source: U.S. Bureau of Labor Statistics (OEWS)*\n\n`;
 
     const employment = seriesMap[seriesIds[0]];
@@ -292,31 +467,28 @@ server.tool(
     code2: z.string().describe("O*NET code for the second career (e.g. your target career)"),
   },
   async ({ code1, code2 }) => {
-    // Fetch both career details and salary data in parallel
-    const [overview1, overview2, skills1, skills2, salary] = await Promise.all([
-      onetFetch(`/online/occupations/${encodeURIComponent(code1)}/`),
-      onetFetch(`/online/occupations/${encodeURIComponent(code2)}/`),
-      onetFetch(`/online/occupations/${encodeURIComponent(code1)}/details/skills?start=1&end=20`),
-      onetFetch(`/online/occupations/${encodeURIComponent(code2)}/details/skills?start=1&end=20`),
-      blsFetch([
-        buildBlsSeriesId(toBls(code1), "13"),
-        buildBlsSeriesId(toBls(code2), "13"),
-        buildBlsSeriesId(toBls(code1), "11"),
-        buildBlsSeriesId(toBls(code2), "11"),
-        buildBlsSeriesId(toBls(code1), "15"),
-        buildBlsSeriesId(toBls(code2), "15"),
-      ]),
-    ]);
+    const occ1 = occupations.get(code1);
+    const occ2 = occupations.get(code2);
+
+    if (!occ1 || !occ2) {
+      const missing = !occ1 ? code1 : code2;
+      return {
+        content: [{ type: "text", text: `No career found with code "${missing}".` }],
+      };
+    }
 
     let text = `# Career Comparison\n`;
-    text += `## ${overview1.title} vs. ${overview2.title}\n\n`;
+    text += `## ${occ1.title} vs. ${occ2.title}\n\n`;
 
     // -- Skill comparison --
+    const skills1 = skills.get(code1) ?? [];
+    const skills2 = skills.get(code2) ?? [];
+
     const skillMap1 = new Map<string, string>();
     const skillMap2 = new Map<string, string>();
 
-    for (const s of skills1.element ?? []) skillMap1.set(s.name, s.description);
-    for (const s of skills2.element ?? []) skillMap2.set(s.name, s.description);
+    for (const s of skills1) skillMap1.set(s.name, s.description);
+    for (const s of skills2) skillMap2.set(s.name, s.description);
 
     const shared: string[] = [];
     const onlyIn1: string[] = [];
@@ -338,46 +510,59 @@ server.tool(
     }
 
     if (onlyIn2.length) {
-      text += `### Skills You'd Need to Learn (in ${overview2.title} but not ${overview1.title})\n`;
+      text += `### Skills You'd Need to Learn (in ${occ2.title} but not ${occ1.title})\n`;
       text += onlyIn2.map((s) => `- 📚 **${s}**: ${skillMap2.get(s)}`).join("\n") + "\n\n";
     }
 
     if (onlyIn1.length) {
-      text += `### Skills Unique to ${overview1.title}\n`;
+      text += `### Skills Unique to ${occ1.title}\n`;
       text += onlyIn1.map((s) => `- ${s}`).join("\n") + "\n\n";
     }
 
-    // -- Salary comparison --
-    if (salary.status === "REQUEST_SUCCEEDED" && salary.Results?.series?.length) {
-      const valMap: Record<string, string | null> = {};
-      for (const s of salary.Results.series) {
-        valMap[s.seriesID] = latestValue(s);
-      }
+    // -- Salary comparison (still uses live BLS API) --
+    try {
+      const salary = await blsFetch([
+        buildBlsSeriesId(toBls(code1), "13"),
+        buildBlsSeriesId(toBls(code2), "13"),
+        buildBlsSeriesId(toBls(code1), "11"),
+        buildBlsSeriesId(toBls(code2), "11"),
+        buildBlsSeriesId(toBls(code1), "15"),
+        buildBlsSeriesId(toBls(code2), "15"),
+      ]);
 
-      const median1 = valMap[buildBlsSeriesId(toBls(code1), "13")];
-      const median2 = valMap[buildBlsSeriesId(toBls(code2), "13")];
-      const low1 = valMap[buildBlsSeriesId(toBls(code1), "11")];
-      const low2 = valMap[buildBlsSeriesId(toBls(code2), "11")];
-      const high1 = valMap[buildBlsSeriesId(toBls(code1), "15")];
-      const high2 = valMap[buildBlsSeriesId(toBls(code2), "15")];
+      if (salary.status === "REQUEST_SUCCEEDED" && salary.Results?.series?.length) {
+        const valMap: Record<string, string | null> = {};
+        for (const s of salary.Results.series) {
+          valMap[s.seriesID] = latestValue(s);
+        }
 
-      text += `### Salary Comparison\n`;
-      text += `| | ${overview1.title} | ${overview2.title} |\n`;
-      text += `|---|---|---|\n`;
-      text += `| 10th percentile | ${formatMoney(low1)} | ${formatMoney(low2)} |\n`;
-      text += `| **Median** | **${formatMoney(median1)}** | **${formatMoney(median2)}** |\n`;
-      text += `| 90th percentile | ${formatMoney(high1)} | ${formatMoney(high2)} |\n\n`;
+        const median1 = valMap[buildBlsSeriesId(toBls(code1), "13")];
+        const median2 = valMap[buildBlsSeriesId(toBls(code2), "13")];
+        const low1 = valMap[buildBlsSeriesId(toBls(code1), "11")];
+        const low2 = valMap[buildBlsSeriesId(toBls(code2), "11")];
+        const high1 = valMap[buildBlsSeriesId(toBls(code1), "15")];
+        const high2 = valMap[buildBlsSeriesId(toBls(code2), "15")];
 
-      if (median1 && median2) {
-        const diff = parseInt(median2, 10) - parseInt(median1, 10);
-        if (diff > 0) {
-          text += `💰 Switching to ${overview2.title} could mean a **${formatMoney(String(diff))}/year** increase at the median.\n`;
-        } else if (diff < 0) {
-          text += `💰 Note: ${overview2.title} pays about **${formatMoney(String(Math.abs(diff)))}/year** less at the median.\n`;
-        } else {
-          text += `💰 Both careers have similar median salaries.\n`;
+        text += `### Salary Comparison\n`;
+        text += `| | ${occ1.title} | ${occ2.title} |\n`;
+        text += `|---|---|---|\n`;
+        text += `| 10th percentile | ${formatMoney(low1)} | ${formatMoney(low2)} |\n`;
+        text += `| **Median** | **${formatMoney(median1)}** | **${formatMoney(median2)}** |\n`;
+        text += `| 90th percentile | ${formatMoney(high1)} | ${formatMoney(high2)} |\n\n`;
+
+        if (median1 && median2) {
+          const diff = parseInt(median2, 10) - parseInt(median1, 10);
+          if (diff > 0) {
+            text += `💰 Switching to ${occ2.title} could mean a **${formatMoney(String(diff))}/year** increase at the median.\n`;
+          } else if (diff < 0) {
+            text += `💰 Note: ${occ2.title} pays about **${formatMoney(String(Math.abs(diff)))}/year** less at the median.\n`;
+          } else {
+            text += `💰 Both careers have similar median salaries.\n`;
+          }
         }
       }
+    } catch {
+      text += `\n*Salary comparison unavailable — could not reach BLS API.*\n`;
     }
 
     return { content: [{ type: "text", text }] };
@@ -394,25 +579,29 @@ server.tool(
     limit: z.number().min(1).max(20).default(10).describe("Max results to return (1-20)"),
   },
   async ({ code, limit }) => {
-    const [overview, related] = await Promise.all([
-      onetFetch(`/online/occupations/${encodeURIComponent(code)}/`),
-      onetFetch(
-        `/online/occupations/${encodeURIComponent(code)}/summary/related_occupations?start=1&end=${limit}`
-      ),
-    ]);
+    const occ = occupations.get(code);
+    if (!occ) {
+      return {
+        content: [{ type: "text", text: `No career found with code "${code}".` }],
+      };
+    }
 
-    let text = `# Careers Similar to ${overview.title}\n\n`;
+    const related = relatedOccupations.get(code) ?? [];
 
-    if (!related.occupation?.length) {
+    let text = `# Careers Similar to ${occ.title}\n\n`;
+
+    if (related.length === 0) {
       text += `No similar careers found for ${code}.\n`;
       return { content: [{ type: "text", text }] };
     }
 
-    text += `Found ${related.total} related careers (showing ${related.occupation.length}):\n\n`;
+    const shown = related.slice(0, limit);
+    text += `Found ${related.length} related careers (showing ${shown.length}):\n\n`;
 
-    for (const occ of related.occupation) {
-      const outlook = occ.tags?.bright_outlook ? " ⭐ Bright Outlook" : "";
-      text += `- **${occ.title}** (${occ.code})${outlook}\n`;
+    for (const rel of shown) {
+      const relOcc = occupations.get(rel.code);
+      const title = relOcc?.title ?? rel.code;
+      text += `- **${title}** (${rel.code})\n`;
     }
 
     text += `\nUse \`get_career_details\` with any code above to learn more about that career.\n`;
