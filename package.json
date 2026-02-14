@@ -1,0 +1,29 @@
+{
+  "name": "career-path-mcp",
+  "version": "1.0.0",
+  "description": "MCP server that gives AI assistants access to real career data from O*NET and BLS",
+  "main": "dist/index.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "career",
+    "onet",
+    "bls",
+    "ai",
+    "claude"
+  ],
+  "author": "Gian Pierre",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "@types/node": "^22.13.4"
+  }
+}
